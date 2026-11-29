@@ -1,0 +1,76 @@
+---
+- name: Configure MongoDB Database Server
+  hosts: database
+  become: yes
+
+  tasks:
+    - name: Update Ubuntu package cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install required packages
+      apt:
+        name:
+          - gnupg
+          - curl
+        state: present
+
+    - name: Download MongoDB public signing key
+      get_url:
+        url: https://pgp.mongodb.com/server-8.0.asc
+        dest: /tmp/server-8.0.asc
+        mode: '0644'
+
+    - name: Convert MongoDB signing key to keyring format
+      command: >
+        gpg --dearmor --batch --yes
+        -o /usr/share/keyrings/mongodb-server-8.0.gpg
+        /tmp/server-8.0.asc
+      args:
+        creates: /usr/share/keyrings/mongodb-server-8.0.gpg
+
+    - name: Add MongoDB 8.0 repository
+      apt_repository:
+        repo: "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/8.0 multiverse"
+        state: present
+        filename: mongodb-org-8.0
+
+    - name: Update package cache after adding MongoDB repository
+      apt:
+        update_cache: yes
+
+    - name: Install MongoDB
+      apt:
+        name: mongodb-org
+        state: present
+
+    - name: Configure MongoDB to listen on localhost and private IP
+      lineinfile:
+        path: /etc/mongod.conf
+        regexp: '^\s*bindIp:'
+        line: '  bindIp: 127.0.0.1,10.0.2.183'
+      notify: Restart MongoDB
+
+    - name: Enable and start MongoDB
+      systemd:
+        name: mongod
+        state: started
+        enabled: yes
+
+    - name: Verify MongoDB service
+      command: systemctl is-active mongod
+      register: mongodb_status
+      changed_when: false
+
+    - name: Display MongoDB service status
+      debug:
+        msg: "MongoDB service status: {{ mongodb_status.stdout }}"
+
+  handlers:
+    - name: Restart MongoDB
+      systemd:
+        name: mongod
+        state: restarted
+
+

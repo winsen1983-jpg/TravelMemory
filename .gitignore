@@ -132,3 +132,23 @@ dist
 
 # Uploaded images
 backend/uploads/
+
+# Terraform state and local variables
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform/
+
+# SSH private keys
+*.pem
+*.key
+travelmemory-aws
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Ansible vault password files
+ansible/vault-password*

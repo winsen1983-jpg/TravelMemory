@@ -1,0 +1,224 @@
+
+---
+- name: Deploy TravelMemory Web Application
+  hosts: web
+  become: yes
+
+  vars:
+    app_dir: /opt/travelmemory
+    backend_dir: /opt/travelmemory/backend
+    frontend_dir: /opt/travelmemory/frontend
+    web_root: /var/www/travelmemory
+
+  tasks:
+    - name: Update Ubuntu package cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install required packages
+      apt:
+        name:
+          - curl
+          - ca-certificates
+          - nginx
+          - git
+        state: present
+
+    - name: Download NodeSource setup script
+      get_url:
+        url: https://deb.nodesource.com/setup_22.x
+        dest: /tmp/nodesource_setup.sh
+        mode: '0755'
+
+    - name: Configure Node.js repository
+      command: bash /tmp/nodesource_setup.sh
+      args:
+        creates: /etc/apt/sources.list.d/nodesource.list
+
+    - name: Update package cache
+      apt:
+        update_cache: yes
+
+    - name: Install Node.js
+      apt:
+        name: nodejs
+        state: present
+
+    - name: Create application directory
+      file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Copy backend source code
+      copy:
+        src: ../backend/
+        dest: "{{ backend_dir }}/"
+        owner: ubuntu
+        group: ubuntu
+        directory_mode: '0755'
+
+    - name: Copy frontend source code
+      copy:
+        src: ../frontend/
+        dest: "{{ frontend_dir }}/"
+        owner: ubuntu
+        group: ubuntu
+        directory_mode: '0755'
+
+    - name: Create backend uploads directory
+      file:
+        path: "{{ backend_dir }}/uploads"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Install backend dependencies
+      command: npm ci --omit=dev
+      args:
+        chdir: "{{ backend_dir }}"
+      become_user: ubuntu
+
+    - name: Configure backend environment
+      copy:
+        dest: "{{ backend_dir }}/.env"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0600'
+        content: |
+          MONGO_URI=mongodb://10.0.2.183:27017/travelmemory
+          PORT=3001
+          CORS_ORIGIN=http://100.54.72.189,http://ec2-100-54-72-189.compute-1.amazonaws.com
+          UPLOAD_DIR=uploads
+          MAX_UPLOAD_MB=5
+          TRUST_PROXY=1
+          NODE_ENV=production
+
+    - name: Create backend systemd service
+      copy:
+        dest: /etc/systemd/system/travelmemory-api.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=TravelMemory Node.js Backend
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=ubuntu
+          Group=ubuntu
+          WorkingDirectory={{ backend_dir }}
+          EnvironmentFile={{ backend_dir }}/.env
+          ExecStart=/usr/bin/node {{ backend_dir }}/index.js
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart TravelMemory Backend
+
+    - name: Install frontend dependencies
+      command: npm ci
+      args:
+        chdir: "{{ frontend_dir }}"
+      become_user: ubuntu
+
+    - name: Build React frontend
+      command: npm run build
+      args:
+        chdir: "{{ frontend_dir }}"
+      environment:
+        REACT_APP_BACKEND_URL: "/"
+      become_user: ubuntu
+
+    - name: Create Nginx web root
+      file:
+        path: "{{ web_root }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: '0755'
+
+    - name: Copy React production build to Nginx
+      copy:
+        src: "{{ frontend_dir }}/build/"
+        dest: "{{ web_root }}/"
+        remote_src: yes
+        owner: www-data
+        group: www-data
+
+    - name: Configure Nginx reverse proxy
+      copy:
+        dest: /etc/nginx/sites-available/travelmemory
+        mode: '0644'
+        content: |
+          server {
+              listen 80;
+              server_name _;
+
+              root {{ web_root }};
+              index index.html;
+
+              client_max_body_size 6m;
+
+              location / {
+                  try_files $uri $uri/ /index.html;
+              }
+
+              location /trip {
+                  proxy_pass http://127.0.0.1:3001;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+
+              location /uploads/ {
+                  proxy_pass http://127.0.0.1:3001;
+                  proxy_set_header Host $host;
+              }
+
+              location = /health {
+                  proxy_pass http://127.0.0.1:3001;
+                  proxy_set_header Host $host;
+              }
+          }
+
+    - name: Enable TravelMemory Nginx configuration
+      file:
+        src: /etc/nginx/sites-available/travelmemory
+        dest: /etc/nginx/sites-enabled/travelmemory
+        state: link
+
+    - name: Disable default Nginx site
+      file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+
+    - name: Validate Nginx configuration
+      command: nginx -t
+      changed_when: false
+
+    - name: Enable and start backend service
+      systemd:
+        name: travelmemory-api
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Enable and restart Nginx
+      systemd:
+        name: nginx
+        enabled: yes
+        state: restarted
+
+  handlers:
+    - name: Restart TravelMemory Backend
+      systemd:
+        name: travelmemory-api
+        state: restarted
+        daemon_reload: yes
